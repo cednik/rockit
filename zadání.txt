@@ -1,0 +1,21 @@
+Napiš mi program v C pro ATTINY25.
+K procesoru je připojené tlačítko, potenciometr a motor.
+Stiskem tlačítka se zapne motor a pomocí PWM se mu nastaví výkon podle hodnoty, přečtené přes ADC z potenciometru.
+Druhým stiskem tlačítka se motor opět vypne.
+Motor je připojený přes N-channel MOSFET na OC0B (PB1).
+Střed potenciometru je připojený na ADC2 (PB4).
+Jeden konec odporové dráhy potenciometru je pevně připojený ke GND, druhý k PB0.
+To je kvůli úspoře energie - když zrovna neprobíhá měření potenciometru, je mu odpojeno napájení.
+Měření by mělo probíhat s frekvencí přibližně 20 Hz (přesná hodnota není důležitá).
+Když je motor vypnutý, měření neprobíhá.
+Tlačítko je připojeno mezi GND a PB2 (INT0).
+Paralelně k tlačítku je připojen kondenzátor, starající se o debouncing (není potřeba řešit softwarově).
+Tlačítko nemá hardwarový pull-up.
+Důraz musí být kladen na spotřebu celého zařízení.
+Vše se musí odehrávat v přerušení, mezi kterými je procesor uspán.
+Pro kontrolu uspání procesoru chci při probuzení nastavit pin PB3 na jedna, při uspání na 0.
+Při inicializaci je potřeba správně nastavit registry, ovládající spotřebu procesoru - vypnout nepotřebné periferie.
+Pokud může pin PB0 být zároveň výstupní a zároveň sloužit jako AREF, použij ho jako referenci pro ADC, jinak použij VCC.
+Procesor je napájen napětím 3.3 V.
+Do komentáře na začátku programu napiš, jak se mají nastavit pojistky procesoru (FUSE bits).
+Pokud mám někde v zadání nějakou chybu (například překlep v čísle pinu), upozorni mě na něj.
