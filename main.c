@@ -5,30 +5,9 @@
  * Author : kubas
  */ 
 
-/*
- * ATTINY25 – Motor PWM Control with Potentiometer & Button
- *
- * Zapojení:
- *  - Motor pøes N-MOSFET na OC0B (PB1)
- *  - Potenciometr støed na ADC2 (PB4), jeden konec na GND, druhý na PB0
- *  - Tlaèítko mezi GND a PB2 (INT0), paralelnì kondenzátor, bez hardwarového pull-up
- *
- * Kontrola spotøeby: vše v pøerušeních, mezi tím SLEEP (Power-down), PB3=1 pøi bìhu, 0 pøi spánku
- * Napájení: 3.3 V
- *
- * Fuse bity (doporuèené nastavení pro nízkou spotøebu, interní RC 1–8 MHz, vypnout BOD):
- *  - LOW:  0xE2 (CKDIV8=0, SUT=10, CKSEL=0010 – 8 MHz RC, dìlièka 8 => 1 MHz)
- *  - HIGH: 0xDF (BODLEVEL=111 – vypnutý BOD)
- *  - EXT:  0xFF (není potøeba mìnit)
- *
- * Poznámky:
- *  - PB0 mùže být AREF i výstup, pokud není aktivní digitální výstup pøi mìøení (zajistíme v kódu).
- *  - Pokud by byl problém, použijte Vcc jako referenci (nastavení v komentáøi u ADC init).
- *  - Èísla pinù odpovídají zadání a datasheetu ATTINY25.
- */
-
 #include <avr/io.h>
 #include <avr/interrupt.h>
+#include <stddef.h>
 
 #define POT_POWER_PIN  PB0      // potentiometer power
 #define MOTOR_PIN      PB1      // OC0B
@@ -41,65 +20,131 @@
 #define INT0_FALLING	(1<<ISC01)
 #define INT0_RISING		((1<<ISC01) | (1<<ISC00))
 
+#define SLEEP_IDLE		((1<<BODS) | (1<<SE) | SLEEP_MODE_IDLE		| INT0_TOGGLE)
+#define SLEEP_DEEP		((1<<BODS) | (1<<SE) | SLEEP_MODE_PWR_DOWN	| INT0_LEVEL )
+
 #define ADC_CONGIG		((1<<ADEN) | (1<<ADIF) | (1<<ADPS2) | (1<<ADPS1) | (1<<ADPS0)) // prescaler 128 (F_ADC=7.8 kHz @1MHz)
 
-typedef enum {
-	STATE_OFF		= (1<<BODS) | (1<<SE) | SLEEP_MODE_PWR_DOWN	| INT0_LEVEL,
-	STATE_START		= (1<<BODS) | (1<<SE) | SLEEP_MODE_IDLE		| INT0_RISING,
-	STATE_RUNNING	= (1<<BODS) | (1<<SE) | SLEEP_MODE_IDLE		| INT0_FALLING,
-	STATE_STOP		= (1<<BODS) | (1<<SE) | SLEEP_MODE_IDLE		| INT0_TOGGLE
-} state_t;
-volatile state_t state = STATE_OFF;
+#define DEBOUNCE_TIME	3 // 50 ms period
 
-ISR(INT0_vect) {
-	PORTB |= (1<<RUN_MARK_PIN);
-	switch(state) {
-	case STATE_OFF:
-		state = STATE_START;
-		PRR = (1<<PRUSI);
-		GTCCR = (1<<PSR0) | (1<<PSR1);
-		TCNT0 = 0;
-		TCCR0A = (1<<COM0B1) // OC0B = non-inverting PWM
-			   | (1<<WGM00); // Phase correct PWM
-		TCCR0B = (1<<CS00); // prescaler 1: f_PWM = F_CPU/1/(2*256) ~ 2 kHz @ 1 MHz
-		OCR0B = 128;
-		TCNT1 = 0;
-		TCCR1 = (1<<CS13) | (1<<CS10); // ~15 Hz @ 1 MHz with 256 prescaler
-		TIFR = (1<<TOV1);
-		TIMSK = (1<<TOIE1);
-		ADMUX = (1<<ADLAR) | (POT_ADC_CH & 0x07);
-		ADCSRA = ADC_CONGIG;
-		break;
-	case STATE_START:
-		state = STATE_RUNNING;
-		break;
-	case STATE_RUNNING:
-		state = STATE_STOP;
-		break;
-	case STATE_STOP:
-		state = STATE_OFF;
-		PORTB &= ~(1<<POT_POWER_PIN);
-		TCCR0B = 0;
-		TCCR0A = 0;
-		TCCR1  = 0;
-		ADCSRA = 0;
-		PRR = (1<<PRTIM1) | (1<<PRTIM0) | (1<<PRUSI) | (1<<PRADC);
-		break;
-	}
-	//PORTB = (PORTB & ~((1<<RUN_MARK_PIN) | (1<<TEST_PIN))) | ((state & ((1<<ISC01) | (1<<ISC00))) << RUN_MARK_PIN);
-	MCUCR = state & ((1<<ISC01) | (1<<ISC00));
-	GIFR = (1<<INTF0);
+volatile uint8_t sleep_mode = SLEEP_DEEP;
+volatile uint8_t debounce_time = 0;
+
+void start_pll(void);
+
+void (*on_push    )(void   ) = start_pll;
+void (*on_release )(void   ) = NULL;
+void (*on_debounce)(void   ) = NULL;
+void (*on_adc     )(uint8_t) = NULL;
+void (*periodic   )(void   ) = NULL;
+
+void sleep(void) {
+	sleep_mode = SLEEP_DEEP;
+	TCCR0B = 0;
+	TCCR0A = 0;
+	TIMSK = 0;
+	TIFR = (1<<OCF0A);
+	PRR = (1<<PRTIM1) | (1<<PRTIM0) | (1<<PRUSI) | (1<<PRADC);
+	on_push			= start_pll;
+	on_release		= NULL;
+	on_debounce		= NULL;
+	on_adc			= NULL;
+	periodic		= NULL;
 }
 
-ISR(TIMER1_OVF_vect) {
-	PORTB |= (1<<RUN_MARK_PIN) | (1<<POT_POWER_PIN);
+void stop(void) {
+	TCCR1  = 0;
+	PLLCSR = 0;
+	ADCSRA = 0;
+	PRR = (1<<PRTIM1) | (1<<PRUSI) | (1<<PRADC);
+	on_debounce = sleep;
+}
+
+void pushed(void) {
+	on_release = stop;
+}
+
+void update_pwm(uint8_t v) {
+	PORTB &= ~(1<<POT_POWER_PIN);
+	OCR1A = v;
+}
+
+void measure_pwm(void) {
+	PORTB |= (1<<POT_POWER_PIN);
+	on_adc = update_pwm;
 	ADCSRA = ADC_CONGIG | (1<<ADIE) | (1<<ADSC);
 }
 
+void start_pwm(void) {
+	if ((PLLCSR & (1<<PLOCK)) != 0) {
+		PLLCSR = (1<<PLLE) | (1<<PCKE) | (1<<LSM);
+		TCNT1 = 0;
+		OCR1A = 0;
+		OCR1C = 0xFF;
+		TCCR1 = (1<<PWM1A) | (1<<COM1A1) | (1<<CS10); // prescaler 1: f_PWM = F_CPU*4/(256) = 32.25 kHz @ 2 MHz
+		ADMUX = (1<<ADLAR) | (POT_ADC_CH & 0x07);
+		ADCSRA = ADC_CONGIG;
+		periodic = measure_pwm;
+		on_push = pushed;
+	}
+}
+
+void start_pll(void) {
+	PLLCSR = (1<<PLLE);
+	on_push = NULL;
+	periodic = start_pwm;
+}
+
+inline void mcu_wakeup(void) {
+	MCUCR = SLEEP_IDLE & ~(1<<SE);
+	PORTB |= (1<<RUN_MARK_PIN);
+}
+
+ISR(INT0_vect) {
+	mcu_wakeup();
+	if (sleep_mode == SLEEP_DEEP) {
+		sleep_mode = SLEEP_IDLE;
+		// start main timer
+		PRR = (1<<PRUSI);
+		GTCCR = (1<<PSR0) | (1<<PSR1);
+		TCNT0 = 0;
+		OCR0A = 98; // ~ 20 Hz
+		TCCR0A = (1<<WGM01); // CTC
+		TCCR0B = (1<<CS02) | (1<<CS00);
+		TIFR = (1<<OCF0A);
+		TIMSK = (1<<OCIE0A);
+		GIFR = (1<<INTF0);
+		on_push();
+	} else { // SLEEP_IDLE
+		if (debounce_time == 0) {
+			if ((PINB & (1<<BUTTON_PIN)) == 0) {
+				if (on_push)
+					on_push();
+				} else {
+				if (on_release)
+					on_release();
+			}
+		}
+	}
+	debounce_time = DEBOUNCE_TIME;
+}
+
+ISR(TIMER0_COMPA_vect) {
+	mcu_wakeup();
+	if (debounce_time != 0) {
+		if (--debounce_time == 0 && on_debounce)
+			on_debounce();
+	}
+	if (periodic)
+		periodic();	
+}
+
 ISR(ADC_vect) {
-	PORTB = (PORTB & ~(1<<POT_POWER_PIN)) | (1<<RUN_MARK_PIN);
-	OCR0B = ADCH;
+	mcu_wakeup();
+	uint8_t v = ADCH;
 	ADCSRA = ADC_CONGIG;
+	if (on_adc)
+		on_adc(v);
 }
 
 int main(void) {
@@ -109,6 +154,8 @@ int main(void) {
 	DIDR0 = (1<<ADC2D);
 	PRR = (1<<PRTIM1) | (1<<PRTIM0) | (1<<PRUSI) | (1<<PRADC);
 	ACSR = (1<<ADC);
+	CLKPR = (1<<CLKPCE);
+	CLKPR = (1<<CLKPS1); // switch to 2 MHz
 	while((PINB & (1<<BUTTON_PIN)) == 0); // charge debouncing capacitor
 	GIFR = (1<<INTF0);
 	GIMSK = (1<<INT0);
@@ -116,10 +163,9 @@ int main(void) {
 		cli();
 		PORTB &= ~(1<<RUN_MARK_PIN);
 		MCUCR = (1<<BODS) | (1<<BODSE);
-		MCUCR = state;
+		MCUCR = sleep_mode;
 		sei();
 		__asm__ __volatile__ ( "sleep" "\n\t" :: );
-		MCUCR = state & ~(1<<SE);
 	}
 	return 0;
 }
