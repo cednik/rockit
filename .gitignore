@@ -14,7 +14,7 @@ rockit.componentinfo.xml
 *.bck
 *.kicad_pcb-bak
 *.sch-bak
-*~
+*~*
 _autosave-*
 *.tmp
 *-save.pro
@@ -27,6 +27,9 @@ fp-info-cache
 ## Autorouter files (exported from Pcbnew)
 *.dsn
 *.ses
+
+## locks
+*~*.lck
 
 ## Exported BOM files
 *.xml
